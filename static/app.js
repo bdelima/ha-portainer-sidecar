@@ -76,11 +76,6 @@ const state = {
   // falling back to "Install" until the next fetch. See
   // pruneInstallResults() for when an entry is dropped.
   installResults: new Map(),
-  // Cleanup: endpoints whose numbers disagree about whether there is anything
-  // for the image prunes to remove, keyed by the endpoint's device_id, with
-  // the dashboard refreshes (their `refreshed_at` stamps) that showed the
-  // disagreement. See imagePruneBlock / trackPruneConflicts.
-  pruneConflict: new Map(),
   // Cleanup: actions running from this tab that change what an endpoint runs
   // (an install, a stack restart, an endpoint reload). pending key -> the
   // endpoint's device_id, for as long as the key is pending. While one is
@@ -543,7 +538,6 @@ async function loadActionItems() {
       state.haSeenDown = false;
     }
     trackCleanupSettle();
-    trackPruneConflicts();
     pruneDismissedTrouble();
     pruneDeletedStale();
     pruneSelection();
@@ -1809,22 +1803,16 @@ const CLEANUP_ACTIONS = [
 //                 that is Unknown (core reports Unknown when nothing can be
 //                 reclaimed) and null when the sensor doesn't exist at all;
 //                 both count as 0 here.
-//   "settling"    the count says there are unused images but reclaimable says
-//                 0. That is most likely the two sensors being read at
-//                 different moments, so the prunes stay off until a second
-//                 dashboard refresh shows the same thing, then the count wins
-//                 and they turn on. (The page re-reads every 15 s but the
-//                 dashboard only refreshes its Cleanup numbers every few
-//                 minutes, so it counts refreshes by their `refreshed_at`
-//                 stamp, not page polls.)
 // A dashboard integration too old to send these (including `status`), or an
 // unknown count, leaves the rows enabled. Volumes are not affected: they are a
 // separate prune.
 //
 // `status` is the dashboard's own per-host verdict and wins over the rest: a
 // host that is computing or unavailable shows no numbers-based reason at all.
-// The "checking…" settling below is separate and sidecar-only: it covers two
-// numbers of a *ready* host that disagree.
+// A *ready* host whose numbers disagree (count says unused images, reclaimable
+// says 0) is not waited on here: the dashboard reports it as computing until
+// the disagreement has lasted 20 s, then as ready, and a ready host's count
+// is believed.
 function hostNotReady(ep) {
   return ep.status === "computing" || ep.status === "unavailable" || endpointActionInFlight(ep);
 }
@@ -1926,48 +1914,17 @@ function cleanupView() {
   return { count: Math.max(0, (raw.count || 0) - held), items };
 }
 
-function imagePruneConflict(ep) {
-  return (
-    ep.images_count !== 0 &&
-    !ep.reclaimable_unavailable &&
-    typeof ep.unused_estimate === "number" &&
-    ep.unused_estimate > 0 &&
-    !(ep.reclaimable_mib > 0) &&
-    !!ep.refreshed_at
-  );
-}
-
 function imagePruneBlock(ep) {
   if (ep.status === "unavailable") return "unavailable";
   if (ep.status === "computing" || endpointActionInFlight(ep)) return "computing";
   if (ep.images_count === 0) return "no-images";
   if (ep.reclaimable_unavailable) return "unavailable";
   if (ep.unused_estimate === 0 && !(ep.reclaimable_mib > 0)) return "nothing";
-  if (imagePruneConflict(ep)) {
-    const rec = state.pruneConflict.get(ep.device_id || ep.host);
-    if (!rec || rec.refreshes.size < 2) return "settling";
-  }
   return null;
 }
 
 function imagePruneHasNothingToDo(ep) {
   return imagePruneBlock(ep) !== null;
-}
-
-// Called after each fetch, before anything renders from the new data.
-function trackPruneConflicts() {
-  const live = new Set();
-  for (const ep of state.data.cleanup.items || []) {
-    if (hostNotReady(ep) || !imagePruneConflict(ep)) continue;
-    const key = ep.device_id || ep.host;
-    live.add(key);
-    const rec = state.pruneConflict.get(key);
-    if (rec) rec.refreshes.add(ep.refreshed_at);
-    else state.pruneConflict.set(key, { refreshes: new Set([ep.refreshed_at]) });
-  }
-  for (const key of [...state.pruneConflict.keys()]) {
-    if (!live.has(key)) state.pruneConflict.delete(key);
-  }
 }
 
 function cleanupActionDisabled(ep, actionId) {
@@ -2097,14 +2054,14 @@ function renderCleanupRows() {
     const indent = !singleEndpoint;
     const noImages = ep.images_count === 0;
     const pruneBlock = imagePruneBlock(ep);
-    const pruneBlockBadge = { computing: "computing…", "no-images": "no images", nothing: "nothing to prune", unavailable: "status unavailable", settling: "checking…" }[pruneBlock] || null;
+    const pruneBlockBadge = { computing: "computing…", "no-images": "no images", nothing: "nothing to prune", unavailable: "status unavailable" }[pruneBlock] || null;
     const unusedBadge = ep.unused_estimate === null || ep.unused_estimate === undefined ? null : `~${ep.unused_estimate} unused`;
     const reclaimBadge = mibToCompactGb(ep.reclaimable_mib);
     const unusedRowBadge = hostNotReady(ep)
       ? pruneBlockBadge
       : noImages
         ? "no images"
-        : pruneBlock === "unavailable" || pruneBlock === "settling"
+        : pruneBlock === "unavailable"
           ? pruneBlockBadge
           : [unusedBadge, reclaimBadge].filter(Boolean).join(" · ") || null;
 
